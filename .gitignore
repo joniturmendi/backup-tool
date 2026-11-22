@@ -1,2 +1,11 @@
+# local config and per-device state
 config.yaml
 logs/
+run-history.csv
+backup.lock
+
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/

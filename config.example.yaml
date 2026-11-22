@@ -1,0 +1,46 @@
+version: "1"
+
+# common
+# Windows paths must be unquoted or single-quoted (in double quotes, "\U" is an invalid escape)
+backupPaths:
+  - C:\Users\example\Desktop
+  - C:\Users\example\Documents
+  - C:\Users\example\Pictures
+
+logPath: C:\Users\example\Documents\backup_logs
+
+# restic
+resticRepo: "s3:https://s3.region.backblazeb2.com/my-backup-bucket"
+resticPasswordFile: C:\backup_config\secrets\restic_repo_pass.txt
+resticEnvFile: C:\backup_config\secrets\restic.env
+resticBackupExtraArgs:
+  - --exclude=*.tmp
+  - --verbose
+resticForgetArgs:
+  - --keep-daily=7
+  - --keep-weekly=8
+  - --keep-monthly=12
+resticCheckExtraArgs:
+  - --verbose
+
+# rsync
+nasHost: "192.168.1.100"
+nasSSHPort: 22
+nasUser: myuser
+sshKeyPath: "~/.ssh/my_rsync_key"
+rsyncTargetFolder: /home/user/my-backup/
+rsyncExtraArgs:
+  - --exclude=.cache
+  - --compress
+
+# monitoring (Healthchecks.io)
+healthchecksPingKey: "your-project-ping-key"
+healthchecksBaseUrl: "https://hc-ping.com"
+
+# scheduling (only applied when the --scheduled flag is passed)
+schedule:
+  resticBackup: 1d
+  resticForget: 1w
+  resticCheck: 1m
+  rsync: 1d
+historyFile: C:\backup_config\run-history.csv

@@ -1,0 +1,5 @@
+PyYAML>=6.0
+python-dotenv>=1.0
+filelock>=3.12
+requests>=2.31
+colorama>=0.4.6
