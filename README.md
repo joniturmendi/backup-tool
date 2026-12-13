@@ -7,7 +7,7 @@ What it does:
 - Runs `restic backup`, `restic forget --prune`, `restic check` and `rsync`. You pick which ones.
 - Optionally decides which of those are due, based on a per-command minimum interval and a local run history. This lets each device use one simple trigger (see [Scheduling](#scheduling)).
 - Optionally reports every command to [Healthchecks.io](https://healthchecks.io/) (see [Monitoring](#monitoring)).
-- Logs to the console (in color) and to one log file per run.
+- Logs to the console and to one log file per run.
 - Allows only one instance at a time per device.
 
 ## Prerequisites
@@ -27,8 +27,6 @@ cd backup-tool
 python -m pip install -r requirements.txt
 cp config.example.yaml config.yaml   # then edit config.yaml
 ```
-
-The dependencies are PyYAML, python-dotenv, filelock, requests and colorama.
 
 ## Usage
 
@@ -91,33 +89,7 @@ On Windows, `--restic-backup` needs an elevated terminal ("Run as administrator"
 
 ## Configuration
 
-The config is a YAML file. [`config.example.yaml`](config.example.yaml) lists every field:
-
-```yaml
-version: "1"
-
-backupPaths:
-  - C:\Users\example\Desktop
-  - C:\Users\example\Documents
-logPath: C:\Users\example\Documents\logs
-
-resticRepo: "s3:https://s3.region.backblazeb2.com/my-backup-bucket"
-resticPasswordFile: C:\backup_config\secrets\restic_repo_pass.txt
-resticEnvFile: C:\backup_config\secrets\restic.env
-
-nasHost: "192.168.1.100"
-nasUser: myuser
-sshKeyPath: "~/.ssh/my_rsync_key"
-rsyncTargetFolder: /my-backup/
-
-healthchecksPingKey: "your-project-ping-key"
-
-schedule:
-  resticBackup: 1d
-  resticForget: 1w
-  resticCheck: 1m
-  rsync: 1d
-```
+The config is a YAML file. [`config.example.yaml`](config.example.yaml) is an example config file and lists every possible field:
 
 | Field                   | Type                        | Required                                                    | Default |
 |-------------------------|-----------------------------|-------------------------------------------------------------|---------|
@@ -143,10 +115,10 @@ schedule:
 
 Field details:
 
-- `version` is the version of the config format, currently `"1"`. Write it as a quoted string. It only changes when the format changes in a backwards-incompatible way. It is unrelated to the script version (`--version`).
+- `version` is the version of the config format, written as a quoted string. It only changes when the format changes in a backwards-incompatible way. It is unrelated to the script version (`--version`).
 - `backupPaths`: on Windows, each entry must be an absolute path with a drive letter, e.g. `C:\Users\example\Documents`. UNC paths (`\\server\share`) and relative paths are rejected.
 - `resticForgetArgs` is the retention policy. If you set it, it replaces the default completely.
-- `sshKeyPath`: on Windows, this is a path inside WSL (e.g. `~/.ssh/my_rsync_key`), because ssh runs in WSL.
+- `sshKeyPath`: on Windows, this is a path inside WSL (e.g. `~/.ssh/my_rsync_key`), because rsync runs in WSL.
 - `healthchecksBaseUrl` can point to a self-hosted Healthchecks instance.
 - Relative paths in the config are resolved against the current working directory. Use absolute paths, since a scheduler may start the script from a different folder.
 
@@ -339,12 +311,12 @@ On Ctrl+C (or SIGTERM on Linux), the script stops the running command and exits 
 
 ## Notes
 
-- To have the log files of a device available on other devices, `logPath` can point to a folder that is already included in the backup paths.
+- To have the log files of a device available on the backups, `logPath` can point to a folder that is already included in the backup paths.
 - Each device must use its own restic repo, because `--restic-forget` groups all the snapshots of the repo together (`--group-by ''`), so a shared repo would apply the retention policy across devices.
 - On Windows, the Task Scheduler task must run as the same user that owns the WSL distro (with "Run with highest privileges"), not as SYSTEM or another account, or `wsl` will not find the distro.
 - On Windows, the script assumes WSL mounts the drives under the default `/mnt`. If `root` was changed in `/etc/wsl.conf`, the rsync paths will be wrong.
 - In the config file, Windows paths must be unquoted or single-quoted, since in double quotes `\U` (and other backslash sequences) are invalid escapes.
-- For a Backblaze B2 repo, create an application key limited to the backup bucket, and put it in the `resticEnvFile`. Lock down that file's permissions (`chmod 600` on Linux/Termux; on Windows, an ACL that only lets your user and Administrators read it). For example, on Windows:
+- Security recommendation: Lock down `resticEnvFile` file's permissions (`chmod 600` on Linux/Termux; on Windows, an ACL that only lets your user and Administrators read it). For example, on Windows:
 
   ```powershell
   icacls C:\backup_config\secrets\restic.env /inheritance:r /grant:r "${env:USERNAME}:R" "Administrators:F"

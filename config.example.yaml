@@ -1,6 +1,6 @@
 version: "1"
 
-# common
+# common for restic and rsync commands
 # Windows paths must be unquoted or single-quoted (in double quotes, "\U" is an invalid escape)
 backupPaths:
   - C:\Users\example\Desktop
