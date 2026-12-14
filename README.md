@@ -199,20 +199,7 @@ started_at,command,result,exit_code,duration_seconds
 
 ### Windows: Task Scheduler
 
-Create one task that runs as administrator, as your own user (the one that owns the WSL distro), with "Run task as soon as possible after a scheduled start is missed" enabled. In PowerShell (as administrator):
-
-```powershell
-$python = (Get-Command python).Source
-$action = New-ScheduledTaskAction -Execute $python `
-    -Argument 'C:\backup-tool\backup.py --restic-backup --restic-forget --restic-check --rsync --monitor --scheduled' `
-    -WorkingDirectory 'C:\backup-tool'
-$trigger = New-ScheduledTaskTrigger -Daily -At 20:00
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew
-$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
-Register-ScheduledTask -TaskName 'Backup' -Action $action -Trigger $trigger -Settings $settings -Principal $principal
-```
-
-Or, in the Task Scheduler GUI:
+Create one task that runs as administrator, as your own user (the one that owns the WSL distro), with "Run task as soon as possible after a scheduled start is missed" enabled. In the Task Scheduler GUI:
 
 1. **General**: run as your own user and tick "Run with highest privileges".
 2. **Triggers**: e.g. Daily at 20:00.
@@ -221,37 +208,87 @@ Or, in the Task Scheduler GUI:
 
 ### Android: Termux
 
-Create a wrapper script, e.g. `~/backup-tool/termux-backup.sh`, and make it executable with `chmod +x`:
-
-```sh
-#!/data/data/com.termux/files/usr/bin/sh
-termux-wake-lock
-cd ~/backup-tool
-python backup.py --restic-backup --restic-forget --restic-check --rsync --monitor --scheduled
-termux-wake-unlock
-```
-
-`termux-wake-lock` keeps Android from suspending Termux while the backup runs.
-
-**Option A: `termux-job-scheduler`** (needs the Termux:API app and `pkg install termux-api`). This runs every 3 hours, only with a network connection, and survives reboots:
+On Android, the script runs inside [Termux](https://termux.dev/), a Linux terminal environment. Install Termux from F-Droid or its GitHub releases, then install the prerequisites and follow [Installation](#installation) from the Termux shell:
 
 ```shell
-termux-job-scheduler --job-id 1 --script ~/backup-tool/termux-backup.sh \
-    --period-ms 10800000 --network any --persisted true
+pkg upgrade
+pkg install python restic rsync openssh git
+termux-setup-storage   # only if you back up shared storage, e.g. /storage/emulated/0/DCIM
 ```
 
-**Option B: cron via `termux-services`**:
+Once a manual run works, automate it with one of the two options below.
 
-```shell
-pkg install cronie termux-services
-# restart Termux, then:
-sv-enable crond
-crontab -e
-# add a line to run every 3 hours:
-0 */3 * * * ~/backup-tool/termux-backup.sh
-```
+Both options let Android keep the schedule. No daemon has to stay alive in Termux, and the schedule survives reboots. The examples aim for a nightly run around 04:00, only on the home Wi-Fi.
 
-Running every few hours is safe: once a command succeeds on a day, the later runs skip it until its interval has passed.
+| | `termux-job-scheduler` | Tasker |
+|---|---|---|
+| Android mechanism | JobScheduler: inexact, runs when the system sees fit | AlarmManager: exact alarms that wake the phone |
+| Timing | Approximate. On battery, Doze delays jobs to maintenance windows; while charging, they run close to on time | On time, even in Doze |
+| Home Wi-Fi check | In the wrapper script | Tasker's Wi-Fi Connected context |
+| Retries | The hourly trigger retries failed commands until the window ends | Only if you build them |
+| Extra apps | Termux:API (free) | Tasker (paid) + Termux:Tasker |
+
+For either option:
+
+- Set an interval for every command in the `schedule` block (e.g. `resticBackup: 1d`, `rsync: 1d`). If the trigger fires more than once a night, `--scheduled` is what keeps each command to one successful run per interval.
+- Set Termux (and Termux:API or Tasker) to "Unrestricted" in Android's battery settings. Otherwise Android may cut the network or suspend the backup mid-run.
+- Reading the Wi-Fi name needs location permission and location turned on.
+
+`termux-wake-lock` in the scripts below keeps Android from suspending Termux while the backup runs.
+
+#### Option A: `termux-job-scheduler`
+
+1. Install the Termux:API app, from the same source as Termux (F-Droid or GitHub), then run `pkg install termux-api`. Grant Termux:API the location permission.
+2. Create `~/backup-tool/termux-backup.sh` and make it executable with `chmod +x`. The job fires every hour; the script only goes on between 04:00 and 07:59 and on the home Wi-Fi:
+
+   ```sh
+   #!/data/data/com.termux/files/usr/bin/sh
+   HOME_SSID="YourHomeWifi"
+
+   # Only between 04:00 and 07:59
+   hour=$(date +%H)
+   [ "$hour" -ge 4 ] && [ "$hour" -lt 8 ] || exit 0
+
+   # Only on the home Wi-Fi
+   ssid=$(termux-wifi-connectioninfo | python -c 'import json,sys; print(json.load(sys.stdin).get("ssid",""))')
+   [ "$ssid" = "$HOME_SSID" ] || exit 0
+
+   termux-wake-lock
+   cd ~/backup-tool
+   python backup.py --restic-backup --restic-forget --restic-check --rsync --monitor --scheduled
+   termux-wake-unlock
+   ```
+
+3. Schedule it: every hour, on an unmetered network (Wi-Fi), and kept across reboots:
+
+   ```shell
+   termux-job-scheduler --job-id 1 --script ~/backup-tool/termux-backup.sh \
+       --period-ms 3600000 --network unmetered --persisted true
+   ```
+
+   If the phone is charging, Doze is off and the job runs close to on time. On battery, Doze may delay the backup to the next maintenance window, or until you first use the phone in the morning; widen the window in the script (e.g. `-lt 12`) so that run still counts. To never run the backup on battery, add `--charging true`: on a night the phone isn't plugged in before the window ends, there is no backup.
+
+Check the job with `termux-job-scheduler --pending`, and remove it with `termux-job-scheduler --cancel --job-id 1`.
+
+#### Option B: Tasker
+
+1. Install Tasker and the Termux:Tasker plugin, from the same source as Termux. In Android's app settings, grant Tasker the "Run commands in Termux environment" permission.
+2. Create `~/.termux/tasker/termux-backup.sh` and make it executable with `chmod +x`. Termux:Tasker only runs scripts from `~/.termux/tasker/`. Tasker checks the time and the Wi-Fi, so the script has no gates:
+
+   ```sh
+   #!/data/data/com.termux/files/usr/bin/sh
+   termux-wake-lock
+   cd ~/backup-tool
+   python backup.py --restic-backup --restic-forget --restic-check --rsync --monitor --scheduled
+   termux-wake-unlock
+   ```
+
+3. In Tasker, create a profile with two contexts:
+   - **Time**: 04:00.
+   - **State → Net → Wifi Connected**: your home Wi-Fi's SSID.
+4. Give it a task with the action **Plugin → Termux:Tasker**, set to run `termux-backup.sh`.
+
+If the phone isn't on the home Wi-Fi at 04:00, that night is skipped.
 
 ## Monitoring
 
