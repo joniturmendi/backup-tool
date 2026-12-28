@@ -216,6 +216,8 @@ pkg install python restic rsync openssh git
 termux-setup-storage   # only if you back up shared storage, e.g. /storage/emulated/0/DCIM
 ```
 
+Clone the repo in the Termux home folder, so that it ends up in `~/backup-tool` (`/data/data/com.termux/files/home/backup-tool`). The automation scripts below expect it there; if you clone it somewhere else, adjust their paths.
+
 Once a manual run works, automate it with one of the two options below.
 
 Both options let Android keep the schedule. No daemon has to stay alive in Termux, and the schedule survives reboots. The examples aim for a nightly run around 04:00, only on the home Wi-Fi.
@@ -273,7 +275,9 @@ Check the job with `termux-job-scheduler --pending`, and remove it with `termux-
 #### Option B: Tasker
 
 1. Install Tasker and the Termux:Tasker plugin, from the same source as Termux. In Android's app settings, grant Tasker the "Run commands in Termux environment" permission.
-2. Create `~/.termux/tasker/termux-backup.sh` and make it executable with `chmod +x`. Termux:Tasker only runs scripts from `~/.termux/tasker/`. Tasker checks the time and the Wi-Fi, so the script has no gates:
+2. Follow the Termux:Tasker plugin configuration in <https://github.com/termux/termux-tasker>.
+3. (Optional) In Tasker, go to **Preferences → Monitor** and disable both **Show Notification Icon** and **Show Notification Icon (No Active Profiles)**. This is recommended to avoid unnecessary notifications.
+4. Create `~/.termux/tasker/termux-backup.sh` and make it executable with `chmod +x`. Termux:Tasker only runs scripts from `~/.termux/tasker/`. Tasker checks the time and the Wi-Fi, so the script has no gates:
 
    ```sh
    #!/data/data/com.termux/files/usr/bin/sh
@@ -283,10 +287,10 @@ Check the job with `termux-job-scheduler --pending`, and remove it with `termux-
    termux-wake-unlock
    ```
 
-3. In Tasker, create a profile with two contexts:
+5. In Tasker, create a profile with two contexts:
    - **Time**: 04:00.
    - **State → Net → Wifi Connected**: your home Wi-Fi's SSID.
-4. Give it a task with the action **Plugin → Termux:Tasker**, set to run `termux-backup.sh`.
+6. Give it a task with the action **Plugin → Termux:Tasker**, set to run `termux-backup.sh`.
 
 If the phone isn't on the home Wi-Fi at 04:00, that night is skipped.
 
