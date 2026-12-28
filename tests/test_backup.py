@@ -1,5 +1,8 @@
-"""Unit tests for the pure logic of backup.py."""
+"""Unit tests for backup.py: the pure logic, and the main flow with fake commands."""
 
+import signal
+import subprocess
+import sys
 from datetime import date, datetime
 from pathlib import Path
 
@@ -198,8 +201,14 @@ def test_last_success_dates_only_counts_successes():
         + "2026-11-09T20:00:00+01:00,restic-backup,FAILURE,3,10\n"
         + "2026-11-05T20:00:00+01:00,restic-backup,SUCCESS,0,10\n"
     )
-    last = backup.last_success_dates(rows)
+    last = backup.last_success_dates(rows, date(2026, 11, 10))
     assert last == {RESTIC_BACKUP: date(2026, 11, 7), RESTIC_FORGET: date(2026, 11, 7)}
+
+
+def test_last_success_dates_ignores_future_rows():
+    rows, _ = backup.parse_history(HISTORY_TEXT + "2030-01-01T20:00:00+01:00,restic-backup,SUCCESS,0,10\n")
+    assert backup.last_success_dates(rows, date(2026, 11, 7))[RESTIC_BACKUP] == date(2026, 11, 7)
+    assert RESTIC_BACKUP not in backup.last_success_dates(rows, date(2026, 11, 6))
 
 
 def test_load_history_missing_file(tmp_path):
@@ -523,6 +532,45 @@ def test_format_command_line_shows_empty_arg():
     assert backup.format_command_line(["restic", "--group-by", ""]) == "restic --group-by ''"
 
 
+@pytest.mark.parametrize(
+    "arg, expected",
+    [
+        ("rest:https://me:s3cret@host:8000/r", "rest:https://me:****@host:8000/r"),
+        ("rest:https://me:p@ss@host/", "rest:https://me:****@host/"),
+        ("s3:https://s3.region.backblazeb2.com/bucket", "s3:https://s3.region.backblazeb2.com/bucket"),
+        ("rest:http://host:8000/a@b", "rest:http://host:8000/a@b"),
+        ("sftp://me@host:22//repo", "sftp://me@host:22//repo"),
+        ("me@192.168.1.100:/backup/", "me@192.168.1.100:/backup/"),
+    ],
+)
+def test_url_password_is_masked_in_command_lines(arg, expected):
+    assert backup.mask_url_password(arg) == expected
+    assert backup.format_command_line(["restic", arg]) == backup.shlex.join(["restic", expected])
+
+
+def test_expand_home(monkeypatch):
+    monkeypatch.setattr(backup.os.path, "expanduser", lambda path: path.replace("~", "/home/me", 1))
+    raw = full_config(backupPaths=["~/docs", "/data"], resticPasswordFile="~/pass", sshKeyPath="~/.ssh/key")
+    config = backup.expand_home(backup.validate_config(raw, [], False, is_windows=False))
+    assert config["backupPaths"] == ["/home/me/docs", "/data"]
+    assert config["resticPasswordFile"] == "/home/me/pass"
+    assert config["sshKeyPath"] == "~/.ssh/key"
+
+
+def test_expand_home_without_password_file():
+    config = backup.validate_config(minimal_config(), [], False, True)
+    assert backup.expand_home(config) == config
+
+
+def test_command_env():
+    base, restic_env = {"PATH": "p", "A": "old"}, {"A": "new"}
+    assert backup.command_env(RESTIC_BACKUP, base, restic_env, True) == {"PATH": "p", "A": "new"}
+    assert backup.command_env(RESTIC_BACKUP, base, None, True) is None
+    # the restic variables are never passed to rsync
+    assert backup.command_env(RSYNC, base, restic_env, True) == {"PATH": "p", "A": "old", "WSL_UTF8": "1"}
+    assert backup.command_env(RSYNC, base, restic_env, False) is None
+
+
 # --------------------------------------------------------------------------- #
 # Log filenames, masking and pings
 # --------------------------------------------------------------------------- #
@@ -685,6 +733,251 @@ def test_not_due_commands_are_not_failures():
     runner = FakeRunner({})
     outcomes = backup.execute_plan([RESTIC_CHECK], runner)
     assert runner.calls == [RESTIC_CHECK] and statuses(outcomes) == {RESTIC_CHECK: "success"}
+
+
+# --------------------------------------------------------------------------- #
+# Stopping a command
+# --------------------------------------------------------------------------- #
+
+
+class FakeProcess:
+    def __init__(self, communicate_error=None):
+        self.communicate_error, self.calls = communicate_error, []
+
+    def poll(self):
+        return None
+
+    def terminate(self):
+        self.calls.append("terminate")
+
+    def communicate(self, timeout=None):
+        self.calls.append("communicate")
+        if self.communicate_error:
+            raise self.communicate_error
+
+    def kill(self):
+        self.calls.append("kill")
+
+    def wait(self):
+        self.calls.append("wait")
+
+
+@pytest.mark.parametrize("is_windows, calls", [(True, ["communicate"]), (False, ["terminate", "communicate"])])
+def test_stop_process_lets_the_command_clean_up(is_windows, calls):
+    proc = FakeProcess()
+    backup.stop_process(proc, is_windows)
+    assert proc.calls == calls
+
+
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("x", 1), KeyboardInterrupt()])
+def test_stop_process_kills_after_timeout_or_second_ctrl_c(error):
+    proc = FakeProcess(error)
+    backup.stop_process(proc, is_windows=True)
+    assert proc.calls == ["communicate", "kill", "wait"]
+
+
+# --------------------------------------------------------------------------- #
+# Main flow, with fake commands
+# --------------------------------------------------------------------------- #
+
+
+class Flow:
+    """Run main() in a temp folder, with a Python snippet in place of each command."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.log_dir = folder / "mylogs"
+        self.history = folder / "run-history.csv"
+        self.snippets = {}
+        self.pings = []
+        self.write_config()
+
+    def write_config(self, **overrides):
+        raw = full_config(logPath=str(self.log_dir), **overrides)
+        (self.folder / "config.yaml").write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    def command(self, command, config, is_windows):
+        return [sys.executable, "-c", self.snippets.get(command, f"print('output of {command}')")]
+
+    def run(self, *args):
+        return backup.main(list(args))
+
+    def logs(self):
+        return sorted(path.name for path in self.log_dir.glob("*")) if self.log_dir.exists() else []
+
+    def log_text(self):
+        [name] = self.logs()
+        return (self.log_dir / name).read_text(encoding="utf-8")
+
+    def recorded(self):
+        rows, errors = backup.load_history(self.history)
+        assert errors == []
+        return [(row.command, row.result, row.exit_code) for row in rows]
+
+
+@pytest.fixture
+def flow(tmp_path, monkeypatch):
+    result = Flow(tmp_path)
+
+    class FakePinger:
+        def __init__(self, base_url, ping_key):
+            pass
+
+        def ping_start(self, slug):
+            result.pings.append((slug, "start"))
+
+        def ping_exit(self, slug, exit_code, output):
+            result.pings.append((slug, exit_code, output))
+
+    monkeypatch.setattr(backup, "SCRIPT_DIR", tmp_path)
+    monkeypatch.setattr(backup, "build_command", result.command)
+    monkeypatch.setattr(backup, "is_windows_admin", lambda: True)
+    monkeypatch.setattr(backup, "HealthchecksPinger", FakePinger)
+    # main() reconfigures the global logger and the SIGTERM handler: restore them
+    monkeypatch.setattr(backup.LOG, "handlers", [])
+    monkeypatch.setattr(backup.LOG, "propagate", True)
+    level, sigterm = backup.LOG.level, signal.getsignal(signal.SIGTERM)
+    yield result
+    backup.LOG.setLevel(level)
+    signal.signal(signal.SIGTERM, sigterm)
+
+
+def test_flow_success(flow):
+    assert flow.run("--restic-forget", "--rsync", "--monitor") == 0
+    [name] = flow.logs()
+    assert name.endswith("_SUCCESS_resticforget_rsync.log")
+    lines = flow.log_text().splitlines()
+    assert "backup.py version" in lines[0]  # kept in memory before the file existed
+    assert "output of rsync" in lines  # command output has no prefix
+    assert lines[-1].endswith(f"Log file saved to {flow.log_dir / name}")
+    assert flow.recorded() == [(RESTIC_FORGET, "SUCCESS", 0), (RSYNC, "SUCCESS", 0)]
+    assert [ping[:2] for ping in flow.pings] == [
+        (RESTIC_FORGET, "start"), (RESTIC_FORGET, 0), (RSYNC, "start"), (RSYNC, 0),
+    ]
+    assert flow.pings[-1][2] == b"output of rsync\n"
+
+
+def test_flow_log_file_is_named_running_during_the_run(flow):
+    flow.snippets[RSYNC] = f"import os; print(os.listdir({str(flow.log_dir)!r}))"
+    assert flow.run("--rsync") == 0
+    assert "_RUNNING.log" in flow.log_text()
+    assert not any("RUNNING" in name for name in flow.logs())
+
+
+def test_flow_failure_skips_the_group(flow):
+    flow.snippets[RESTIC_FORGET] = "raise SystemExit(3)"
+    assert flow.run("--restic-forget", "--restic-check", "--rsync", "--monitor") == 1
+    [name] = flow.logs()
+    assert name.endswith("_FAILURE_resticforget_resticcheck_rsync.log")
+    assert "restic forget failed with exit code 3" in flow.log_text()
+    assert flow.recorded() == [(RESTIC_FORGET, "FAILURE", 3), (RSYNC, "SUCCESS", 0)]
+    assert RESTIC_CHECK not in {ping[0] for ping in flow.pings}
+
+
+def test_flow_command_that_cannot_start(flow, monkeypatch):
+    monkeypatch.setattr(backup, "build_command", lambda *args: [str(flow.folder / "no-such-program")])
+    assert flow.run("--rsync") == 1
+    assert flow.recorded() == [(RSYNC, "FAILURE", 127)]
+    assert "rsync could not be started" in flow.log_text()
+
+
+def test_flow_interruption(flow, monkeypatch):
+    flow.snippets[RESTIC_CHECK] = "import time; print('started', flush=True); time.sleep(60)"
+    monkeypatch.setattr(backup, "STOP_GRACE_SECONDS", 0.2)
+
+    def interrupt(line):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(backup, "log_output_line", interrupt)
+    assert flow.run("--restic-check", "--rsync", "--monitor") == 1
+    [name] = flow.logs()
+    assert name.endswith("_FAILURE_resticcheck.log")
+    assert "Interrupted" in flow.log_text()
+    assert flow.recorded() == []
+    assert flow.pings == [(RESTIC_CHECK, "start")]
+    lock = backup.acquire_lock(flow.folder / backup.LOCK_FILE)
+    assert lock is not None
+    lock.release()
+
+
+def test_flow_lock_held_by_another_instance(flow, capsys):
+    lock = backup.acquire_lock(flow.folder / backup.LOCK_FILE)
+    try:
+        assert flow.run("--rsync") == 0
+    finally:
+        lock.release()
+    assert "[WARNING] Another instance" in capsys.readouterr().out
+    assert flow.logs() == [] and flow.recorded() == []
+
+
+def test_flow_scheduled_runs_only_due_commands(flow, capsys):
+    flow.write_config(schedule={"resticForget": "1d", "resticCheck": "500y"})
+    flow.history.write_text(
+        "2020-01-01T20:00:00+01:00,restic-forget,SUCCESS,0,1\n"
+        "2020-01-01T20:00:00+01:00,restic-check,SUCCESS,0,1\n",
+        encoding="utf-8",
+    )
+    assert flow.run("--restic-forget", "--restic-check", "--rsync", "--scheduled", "--monitor") == 0
+    assert flow.logs()[0].endswith("_SUCCESS_resticforget_rsync.log")
+    assert [row[0] for row in flow.recorded()[2:]] == [RESTIC_FORGET, RSYNC]
+    assert RESTIC_CHECK not in {ping[0] for ping in flow.pings}
+    assert "restic-check not due (last success 2020-01-01, next due 2520-01-01)" in capsys.readouterr().out
+
+
+def test_flow_scheduled_nothing_due(flow):
+    flow.write_config(schedule={"rsync": "500y"})
+    flow.history.write_text("2020-01-01T20:00:00+01:00,rsync,SUCCESS,0,1\n", encoding="utf-8")
+    assert flow.run("--rsync", "--scheduled") == 0
+    assert flow.logs() == [] and len(flow.recorded()) == 1
+
+
+def test_flow_scheduled_ignores_future_rows(flow, capsys):
+    flow.write_config(schedule={"rsync": "1d"})
+    flow.history.write_text("9000-01-01T20:00:00+01:00,rsync,SUCCESS,0,1\n", encoding="utf-8")
+    assert flow.run("--rsync", "--scheduled") == 0
+    assert len(flow.recorded()) == 2
+    assert "[WARNING] Ignoring 1 row(s) dated in the future" in capsys.readouterr().out
+
+
+def test_flow_dry_run_has_no_side_effects(flow, capsys):
+    before = sorted(flow.folder.iterdir())
+    assert flow.run("--rsync", "--monitor", "--dry-run") == 0
+    assert sorted(flow.folder.iterdir()) == before and flow.pings == []
+    out = capsys.readouterr().out
+    assert "Would run rsync" in out and "secret-key" not in out
+
+
+def test_flow_no_command_logs_to_the_config_log_path(flow):
+    assert flow.run() == 1
+    [name] = flow.logs()
+    assert name.endswith("_FAILURE.log")
+    assert not (flow.folder / "logs").exists()
+
+
+@pytest.mark.parametrize("content", [None, "a: [", "version: '1'\nlogPath: 5\n"])
+def test_flow_no_command_without_usable_config_logs_to_default(flow, content):
+    path = flow.folder / "config.yaml"
+    path.unlink() if content is None else path.write_text(content, encoding="utf-8")
+    assert flow.run() == 1
+    assert len(list((flow.folder / "logs").glob("*_FAILURE.log"))) == 1
+
+
+def test_flow_invalid_config_still_writes_a_log(flow):
+    flow.write_config(typo=1)
+    assert flow.run("--rsync") == 1
+    assert "unknown field 'typo'" in flow.log_text()
+    assert flow.recorded() == []
+
+
+def test_flow_restic_backup_needs_admin_on_windows(flow, monkeypatch):
+    monkeypatch.setattr(backup, "is_windows_admin", lambda: False)
+    args = backup.build_arg_parser().parse_args(["--restic-backup"])
+    run = backup.BackupRun(args, backup.setup_logging(), is_windows=True)
+    exit_code = run.execute()
+    run.finish(exit_code)
+    assert exit_code == 1
+    assert "requires admin rights" in flow.log_text()
+    assert flow.recorded() == []
 
 
 # --------------------------------------------------------------------------- #

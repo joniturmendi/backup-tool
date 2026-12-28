@@ -28,6 +28,8 @@ python -m pip install -r requirements.txt
 cp config.example.yaml config.yaml   # then edit config.yaml
 ```
 
+If you use the restic commands, the restic repo must be initialized before the first run. The script does not do it.
+
 ## Usage
 
 ```shell
@@ -120,6 +122,7 @@ Field details:
 - `resticForgetArgs` is the retention policy. If you set it, it replaces the default completely.
 - `sshKeyPath`: on Windows, this is a path inside WSL (e.g. `~/.ssh/my_rsync_key`), because rsync runs in WSL.
 - `healthchecksBaseUrl` can point to a self-hosted Healthchecks instance.
+- A leading `~` is expanded in `resticPasswordFile`, `resticEnvFile`, `logPath`, `historyFile` and, on Linux, `backupPaths`.
 - Relative paths in the config are resolved against the current working directory. Use absolute paths, since a scheduler may start the script from a different folder.
 
 ### Validation
@@ -195,6 +198,7 @@ started_at,command,result,exit_code,duration_seconds
 - A row is written right after each command finishes, with or without `--scheduled`. Commands that were not due, skipped after a failure, or interrupted are not recorded.
 - The file is only appended to, never rewritten. It is read only when `--scheduled` is passed.
 - Malformed rows are reported as errors (with the line number) and ignored. They do not change the exit code.
+- Rows dated in the future (e.g. written while the device clock was wrong) are ignored with a warning, so they cannot keep a command from being due.
 - The file holds per-device state. Do not share it between devices: don't commit it to git or put it in a synced folder. If it is lost, every scheduled command just runs on the next call.
 
 ### Windows: Task Scheduler
@@ -204,7 +208,8 @@ Create one task that runs as administrator, as your own user (the one that owns 
 1. **General**: run as your own user and tick "Run with highest privileges".
 2. **Triggers**: e.g. Daily at 20:00.
 3. **Actions**: Program `python.exe` (full path), arguments `C:\backup-tool\backup.py --restic-backup --restic-forget --restic-check --rsync --monitor --scheduled`, start in `C:\backup-tool`.
-4. **Settings**: tick "Run task as soon as possible after a scheduled start is missed".
+4. **Conditions**: on a laptop, untick "Start the task only if the computer is on AC power". It is ticked by default, together with "Stop if the computer switches to battery power", so a backup would not start on battery, and unplugging the laptop would stop a running one.
+5. **Settings**: tick "Run task as soon as possible after a scheduled start is missed".
 
 ### Android: Termux
 
@@ -340,7 +345,7 @@ Only one instance runs at a time on a device. The script locks `backup.lock` nex
 
 ## Interruption
 
-On Ctrl+C (or SIGTERM on Linux), the script stops the running command and exits with code 1. It runs no further commands, records no history row for the interrupted command, and sends no more pings. It only finishes the log file.
+On Ctrl+C (or SIGTERM on Linux), the script stops the running command and exits with code 1. The command gets up to 60 seconds to finish cleanly, so that restic can remove its lock from the repo; press Ctrl+C again to kill it right away. If restic is killed, later commands may fail with "repository is already locked" until you run `restic unlock`. The script runs no further commands, records no history row for the interrupted command, and sends no more pings. It only finishes the log file.
 
 ## Exit codes
 
@@ -352,20 +357,24 @@ On Ctrl+C (or SIGTERM on Linux), the script stops the running command and exits 
 
 ## Notes
 
-- To have the log files of a device available on the backups, `logPath` can point to a folder that is already included in the backup paths.
+- To have the log files of a device available on the backups, `logPath` can point to a folder that is already included in the backup paths. In that case there are always new items (the logs) to back up, so `--skip-if-unchanged` never takes effect.
 - Each device must use its own restic repo, because `--restic-forget` groups all the snapshots of the repo together (`--group-by ''`), so a shared repo would apply the retention policy across devices.
 - On Windows, the Task Scheduler task must run as the same user that owns the WSL distro (with "Run with highest privileges"), not as SYSTEM or another account, or `wsl` will not find the distro.
 - On Windows, the script assumes WSL mounts the drives under the default `/mnt`. If `root` was changed in `/etc/wsl.conf`, the rsync paths will be wrong.
 - In the config file, Windows paths must be unquoted or single-quoted, since in double quotes `\U` (and other backslash sequences) are invalid escapes.
-- Security recommendation: Lock down `resticEnvFile` file's permissions (`chmod 600` on Linux/Termux; on Windows, an ACL that only lets your user and Administrators read it). For example, on Windows:
+- Security recommendation: Lock down the permissions of every file that holds a secret: `resticPasswordFile`, `resticEnvFile` and `config.yaml` (it holds the Healthchecks ping key, and the repo credentials if they are part of the `resticRepo` URL). Use `chmod 600` on Linux/Termux and, on Windows, an ACL that only lets your user and Administrators read them. For example, on Windows:
 
   ```powershell
+  icacls C:\backup_config\secrets\restic_repo_pass.txt /inheritance:r /grant:r "${env:USERNAME}:R" "Administrators:F"
   icacls C:\backup_config\secrets\restic.env /inheritance:r /grant:r "${env:USERNAME}:R" "Administrators:F"
+  icacls C:\backup-tool\config.yaml /inheritance:r /grant:r "${env:USERNAME}:R" "Administrators:F"
   ```
+
+  After this, editing those files needs an editor run as administrator.
 
 ## Development
 
-The pure logic (config validation, scheduling, history parsing, command building, log names, ping URLs, group failure rules) lives in side-effect-free functions in `backup.py`. It is covered by unit tests that need neither restic, rsync, WSL, the network nor admin rights:
+The pure logic (config validation, scheduling, history parsing, command building, log names, ping URLs, group failure rules) lives in `backup.py`. The unit tests cover it, and also the main flow (schedule, lock, log files, interruption) with fake commands. They need neither restic, rsync, WSL, the network nor admin rights:
 
 ```shell
 python -m pip install -r requirements-dev.txt

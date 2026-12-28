@@ -87,6 +87,7 @@ LOCK_FILE = "backup.lock"
 
 INTERVAL_RE = re.compile(r"^[1-9][0-9]*[dwmy]$")
 WINDOWS_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+URL_PASSWORD_RE = re.compile(r"(://[^/:@\s]*:)[^/\s]*@")
 
 HISTORY_COLUMNS = ["started_at", "command", "result", "exit_code", "duration_seconds"]
 RESULT_SUCCESS = "SUCCESS"
@@ -104,6 +105,10 @@ PING_TIMEOUT_SECONDS = 10
 PING_RETRIES = 3
 PING_BODY_MAX_BYTES = 100 * 1024
 SECRET_MASK = "****"
+
+# How long an interrupted command gets to exit by itself (e.g. so that restic can
+# finish its current uploads and remove its repo lock) before it is killed.
+STOP_GRACE_SECONDS = 60
 
 SUCCESS = 25
 logging.addLevelName(SUCCESS, "SUCCESS")
@@ -481,11 +486,15 @@ def parse_history(text: str) -> tuple[list[HistoryRow], list[tuple[int, str]]]:
     return rows, errors
 
 
-def last_success_dates(rows: Iterable[HistoryRow]) -> dict[str, date]:
-    """Return the date of the last successful run of each command."""
+def last_success_dates(rows: Iterable[HistoryRow], today: date) -> dict[str, date]:
+    """Return the date of the last successful run of each command.
+
+    Rows dated after `today` are ignored: they come from a wrong device clock, and
+    would otherwise keep the command from being due until that date.
+    """
     result: dict[str, date] = {}
     for row in rows:
-        if row.result != RESULT_SUCCESS:
+        if row.result != RESULT_SUCCESS or row.run_date > today:
             continue
         if row.command not in result or row.run_date > result[row.command]:
             result[row.command] = row.run_date
@@ -581,8 +590,23 @@ def build_command(command: str, config: Mapping, is_windows: bool) -> list[str]:
 
 
 def format_command_line(cmd: Sequence[str]) -> str:
-    """Render a command list for the logs (empty args show as '')."""
-    return shlex.join(cmd)
+    """Render a command list for the logs (empty args show as '', URL passwords masked)."""
+    return shlex.join(mask_url_password(arg) for arg in cmd)
+
+
+def command_env(
+    command: str,
+    base_env: Mapping[str, str],
+    restic_env: Mapping[str, str] | None,
+    is_windows: bool,
+) -> dict[str, str] | None:
+    """Return the environment for a command, or None to inherit the current one."""
+    if command in RESTIC_COMMANDS and restic_env:
+        return {**base_env, **restic_env}
+    if command == RSYNC and is_windows:
+        # Without this, the messages of wsl.exe itself are UTF-16 instead of UTF-8.
+        return {**base_env, "WSL_UTF8": "1"}
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -607,6 +631,11 @@ def running_log_filename(started: datetime) -> str:
 def mask_secret(text: str, secret: str | None) -> str:
     """Replace every occurrence of `secret` in `text` with a mask."""
     return text.replace(secret, SECRET_MASK) if secret else text
+
+
+def mask_url_password(text: str) -> str:
+    """Mask the password of `scheme://user:password@host` URLs."""
+    return URL_PASSWORD_RE.sub(rf"\g<1>{SECRET_MASK}@", text)
 
 
 def ping_url(base_url: str, ping_key: str, slug: str, suffix: str) -> str:
@@ -841,6 +870,18 @@ def load_yaml_file(path: Path) -> object:
         raise ConfigError(f"config file {str(path)!r} could not be read: {exc}") from None
 
 
+def expand_home(config: Mapping) -> dict:
+    """Expand a leading `~` in the local paths that are passed to the commands.
+
+    `sshKeyPath` is left as is: ssh expands it, inside WSL on Windows.
+    """
+    expanded = dict(config)
+    if config["resticPasswordFile"]:
+        expanded["resticPasswordFile"] = os.path.expanduser(config["resticPasswordFile"])
+    expanded["backupPaths"] = [os.path.expanduser(path) for path in config["backupPaths"]]
+    return expanded
+
+
 def load_restic_env(path_value: str) -> dict[str, str]:
     path = Path(os.path.expanduser(path_value))
     if not path.is_file():
@@ -893,13 +934,23 @@ def acquire_lock(path: Path) -> filelock.BaseFileLock | None:
     return lock
 
 
-def stop_process(proc: subprocess.Popen) -> None:
+def stop_process(proc: subprocess.Popen, is_windows: bool) -> None:
+    """Stop a command, giving it time to clean up (e.g. restic removes its repo lock)."""
     if proc.poll() is not None:
         return
+    LOG.info(
+        f"Waiting up to {STOP_GRACE_SECONDS}s for the running command to stop "
+        "(press Ctrl+C again to kill it)"
+    )
     try:
-        proc.terminate()
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
+        # On Windows, terminate() kills the process right away, so only wait: the
+        # command shares the console, so it has received the Ctrl+C too.
+        if not is_windows:
+            proc.terminate()
+        # communicate() also drains the output, so a full pipe cannot block the exit.
+        proc.communicate(timeout=STOP_GRACE_SECONDS)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+        LOG.warning("Killing the running command")
         proc.kill()
         proc.wait()
     except OSError:
@@ -933,7 +984,7 @@ def run_streaming(cmd: Sequence[str], env: Mapping[str, str] | None) -> tuple[in
             tail.append_line(line)
         return proc.wait(), tail.get()
     except BaseException:
-        stop_process(proc)
+        stop_process(proc, is_windows=os.name == "nt")
         raise
     finally:
         if proc.stdout is not None:
@@ -1065,6 +1116,11 @@ class BackupRun:
                 "No command provided: pass at least one of --restic-backup, "
                 "--restic-forget, --restic-check or --rsync"
             )
+            # Best effort, only so that log_dir() can use the logPath of the config.
+            try:
+                self.raw_config = load_yaml_file(resolve_config_path(args.config_file))
+            except ConfigError:
+                pass
             return EXIT_ERROR
 
         try:
@@ -1072,6 +1128,7 @@ class BackupRun:
             LOG.info(f"Loading config file {config_path}")
             self.raw_config = load_yaml_file(config_path)
             self.config = validate_config(self.raw_config, commands, args.monitor, self.is_windows)
+            self.config = expand_home(self.config)
             if self.config["resticEnvFile"]:
                 self.restic_env = load_restic_env(self.config["resticEnvFile"])
         except ConfigError as exc:
@@ -1124,8 +1181,14 @@ class BackupRun:
             rows, errors = [], []
         for line_number, reason in errors:
             LOG.error(f"Ignoring malformed row in run history {path} at line {line_number}: {reason}")
-        last_success = last_success_dates(rows)
         today = date.today()
+        future_rows = sum(row.run_date > today for row in rows)
+        if future_rows:
+            LOG.warning(
+                f"Ignoring {future_rows} row(s) dated in the future in run history {path} "
+                "(was the device clock wrong?)"
+            )
+        last_success = last_success_dates(rows, today)
         due: list[str] = []
         for command in commands:
             decision = decide_due(command, self.config["schedule"], last_success, today)
@@ -1177,9 +1240,7 @@ class BackupRun:
         self.logged_commands.append(command)
         name = DISPLAY_NAMES[command]
         cmd = build_command(command, self.config, self.is_windows)
-        env = None
-        if command in RESTIC_COMMANDS and self.restic_env:
-            env = {**os.environ, **self.restic_env}
+        env = command_env(command, os.environ, self.restic_env, self.is_windows)
 
         if self.pinger:
             self.pinger.ping_start(command)
