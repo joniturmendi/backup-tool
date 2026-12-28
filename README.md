@@ -396,3 +396,7 @@ The pure logic (config validation, scheduling, history parsing, command building
 python -m pip install -r requirements-dev.txt
 python -m pytest
 ```
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
