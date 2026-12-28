@@ -28,6 +28,20 @@ python -m pip install -r requirements.txt
 cp config.example.yaml config.yaml   # then edit config.yaml
 ```
 
+### Virtual environment (optional)
+
+A virtual environment is not required, but it is recommended: it keeps the dependencies separate from the system Python. Some Linux distros (e.g. recent Debian and Ubuntu) also block `pip install` outside one, with an `externally-managed-environment` error. Create and activate it before the `pip install` step above:
+
+```shell
+python -m venv .venv
+.venv\Scripts\Activate.ps1     # Windows (PowerShell)
+source .venv/bin/activate      # Linux/Termux
+```
+
+Activation only lasts for the current terminal. Scheduled runs must therefore call the Python of the virtual environment by its path, or the script will not find its dependencies: `.venv\Scripts\python.exe` on Windows, `.venv/bin/python` on Linux/Termux.
+
+### Restic repo
+
 If you use the restic commands, the restic repo must be initialized before the first run. The script does not do it.
 
 ## Usage
@@ -207,7 +221,7 @@ Create one task that runs as administrator, as your own user (the one that owns 
 
 1. **General**: run as your own user and tick "Run with highest privileges".
 2. **Triggers**: e.g. Daily at 20:00.
-3. **Actions**: Program `python.exe` (full path), arguments `C:\backup-tool\backup.py --restic-backup --restic-forget --restic-check --rsync --monitor --scheduled`, start in `C:\backup-tool`.
+3. **Actions**: Program `python.exe` (full path; with a [virtual environment](#virtual-environment-optional), `C:\backup-tool\.venv\Scripts\python.exe`), arguments `C:\backup-tool\backup.py --restic-backup --restic-forget --restic-check --rsync --monitor --scheduled`, start in `C:\backup-tool`.
 4. **Conditions**: on a laptop, untick "Start the task only if the computer is on AC power". It is ticked by default, together with "Stop if the computer switches to battery power", so a backup would not start on battery, and unplugging the laptop would stop a running one.
 5. **Settings**: tick "Run task as soon as possible after a scheduled start is missed".
 
@@ -242,6 +256,8 @@ For either option:
 - Reading the Wi-Fi name needs location permission and location turned on.
 
 `termux-wake-lock` in the scripts below keeps Android from suspending Termux while the backup runs.
+
+If you installed the dependencies in a [virtual environment](#virtual-environment-optional), replace `python backup.py` with `.venv/bin/python backup.py` in the scripts below.
 
 #### Option A: `termux-job-scheduler`
 
