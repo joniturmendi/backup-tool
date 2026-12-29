@@ -219,11 +219,28 @@ started_at,command,result,exit_code,duration_seconds
 
 Create one task that runs as administrator, as your own user (the one that owns the WSL distro), with "Run task as soon as possible after a scheduled start is missed" enabled. In the Task Scheduler GUI:
 
-1. **General**: run as your own user and tick "Run with highest privileges".
+1. **General**: run as your own user, select "Run only when user is logged on" and tick "Run with highest privileges".
 2. **Triggers**: e.g. Daily at 20:00.
-3. **Actions**: Program `python.exe` (full path; with a [virtual environment](#virtual-environment-optional), `C:\backup-tool\.venv\Scripts\python.exe`), arguments `C:\backup-tool\backup.py --restic-backup --restic-forget --restic-check --rsync --monitor --scheduled`, start in `C:\backup-tool`.
+3. **Actions**: Program `python.exe` (full path; with a [virtual environment](#virtual-environment-optional), `"C:\backup-tool\.venv\Scripts\python.exe"`), arguments `C:\backup-tool\backup.py --restic-backup --restic-forget --restic-check --rsync --config-file 'C:\backup_config\config.yaml' --monitor --scheduled`, start in `C:\backup-tool`.
 4. **Conditions**: on a laptop, untick "Start the task only if the computer is on AC power". It is ticked by default, together with "Stop if the computer switches to battery power", so a backup would not start on battery, and unplugging the laptop would stop a running one.
 5. **Settings**: tick "Run task as soon as possible after a scheduled start is missed".
+
+#### Hide the console window (optional)
+
+With "Run only when user is logged on" selected in **General**, the task opens a console window for the whole run. To hide it, start the script through PowerShell, with this in **Actions**:
+
+- **Program**: `"C:\Program Files\PowerShell\7\pwsh.exe"` (PowerShell 7), or `"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"` (Windows PowerShell, included in Windows).
+- **Arguments** (use the full path of your `python.exe`):
+
+  ```text
+  -NoProfile -NonInteractive -WindowStyle Hidden -Command "& 'C:\backup-tool\.venv\Scripts\python.exe' C:\backup-tool\backup.py --restic-backup --restic-forget --restic-check --rsync --config-file 'C:\backup_config\config.yaml' --monitor --scheduled; exit $LASTEXITCODE"
+  ```
+
+- **Start in**: `C:\backup-tool`.
+
+Notes:
+
+- The window may still flash briefly when the task starts, because PowerShell can only hide it once it is running.
 
 ### Android: Termux
 
